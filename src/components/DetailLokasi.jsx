@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import DashboardLayout from "./dashboard/DashboardLayout";
 import Toast from "./Toast";
@@ -40,6 +40,12 @@ const icons = {
       <circle cx="12" cy="10" r="3" />
     </svg>
   ),
+  search: (
+    <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <circle cx="11" cy="11" r="8" />
+      <path d="m21 21-4.3-4.3" />
+    </svg>
+  ),
   user: (
     <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
       <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
@@ -75,6 +81,11 @@ const icons = {
   trash: (
     <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
       <path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+    </svg>
+  ),
+  plus: (
+    <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+      <path d="M12 5v14M5 12h14" />
     </svg>
   ),
 };
@@ -127,6 +138,117 @@ function formatAttemptTime(isoStr) {
   );
 }
 
+function formatPhotonSubtitle(props = {}) {
+  return [props.street, props.district, props.city || props.county, props.state]
+    .filter(Boolean)
+    .join(", ");
+}
+
+async function searchPlacesByName(query) {
+  const trimmed = String(query || "").trim();
+  if (trimmed.length < 2) return [];
+
+  try {
+    const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(
+      trimmed
+    )}&lat=-7.96&lon=112.63&limit=6`;
+    const res = await fetch(photonUrl);
+    if (res.ok) {
+      const json = await res.json();
+      const features = Array.isArray(json?.features) ? json.features : [];
+      if (features.length > 0) {
+        return features
+          .map((feature, idx) => {
+            const coords = feature?.geometry?.coordinates;
+            const props = feature?.properties || {};
+            if (!Array.isArray(coords) || coords.length < 2) return null;
+            const lng = Number(coords[0]);
+            const lat = Number(coords[1]);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+            const name =
+              props.name ||
+              props.street ||
+              props.city ||
+              props.county ||
+              trimmed;
+            const subtitle = formatPhotonSubtitle(props) || "Indonesia";
+            return {
+              id: `photon-${props.osm_id || idx}-${lat.toFixed(4)}`,
+              name,
+              subtitle,
+              latitude: Number(lat.toFixed(6)),
+              longitude: Number(lng.toFixed(6)),
+            };
+          })
+          .filter(Boolean);
+      }
+    }
+  } catch {
+    // Fallback ke Nominatim
+  }
+
+  try {
+    const nominatimUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(
+      trimmed
+    )}&countrycodes=id&limit=5`;
+    const res = await fetch(nominatimUrl);
+    if (res.ok) {
+      const rows = await res.json();
+      if (Array.isArray(rows)) {
+        return rows
+          .map((row, idx) => {
+            const lat = Number(row.lat);
+            const lng = Number(row.lon);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+            const parts = String(row.display_name || "").split(",");
+            const name = parts[0]?.trim() || trimmed;
+            const subtitle = parts.slice(1, 4).join(",").trim() || "Indonesia";
+            return {
+              id: `nom-${row.place_id || idx}`,
+              name,
+              subtitle,
+              latitude: Number(lat.toFixed(6)),
+              longitude: Number(lng.toFixed(6)),
+            };
+          })
+          .filter(Boolean);
+      }
+    }
+  } catch {
+    // Abaikan error jaringan pencarian peta
+  }
+
+  return [];
+}
+
+async function reverseGeocodeName(lat, lng) {
+  try {
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
+      lat
+    )}&lon=${encodeURIComponent(lng)}`;
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const data = await res.json();
+    const addr = data?.address || {};
+    const shortTitle =
+      data?.name ||
+      addr.building ||
+      addr.amenity ||
+      addr.road ||
+      addr.suburb ||
+      addr.village;
+    const area = [addr.road, addr.suburb || addr.village, addr.city || addr.county]
+      .filter(Boolean)
+      .join(", ");
+    return {
+      name: shortTitle || "Lokasi GPS Perangkat Saya",
+      subtitle: area || data?.display_name || "Lokasi GPS terdeteksi",
+    };
+  } catch {
+    return null;
+  }
+}
+
 export default function DetailLokasi() {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
@@ -141,14 +263,27 @@ export default function DetailLokasi() {
   const [mapLayer, setMapLayer] = useState("m"); // 'm' = peta jalan, 'k' = satelit
   const [updatingLocationId, setUpdatingLocationId] = useState(null);
   const [isLocatingGps, setIsLocatingGps] = useState(false);
+  const [isSavingNew, setIsSavingNew] = useState(false);
 
+  // Form Lokasi Baru (tanpa input manual latitude & longitude)
   const [formState, setFormState] = useState({
     name: "",
-    latitude: "",
-    longitude: "",
+    subtitle: "",
     radius_m: "100",
+    resolvedLat: null,
+    resolvedLng: null,
+    sourceLabel: "",
   });
   const [formError, setFormError] = useState("");
+
+  // Search bar di bagian Map
+  const [mapSearchQuery, setMapSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState([]);
+  const [isSearchingMap, setIsSearchingMap] = useState(false);
+  const [showSearchDropdown, setShowSearchDropdown] = useState(false);
+  const [mapPreviewPlace, setMapPreviewPlace] = useState(null);
+  const searchBoxRef = useRef(null);
+
   const [toast, setToast] = useState({
     open: false,
     title: "",
@@ -179,6 +314,42 @@ export default function DetailLokasi() {
     fetchLocationState();
   }, [fetchLocationState]);
 
+  // Tutup dropdown saat klik di luar area search bar peta
+  useEffect(() => {
+    function handleClickOutside(e) {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target)) {
+        setShowSearchDropdown(false);
+      }
+    }
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
+
+  // Debounced search untuk search bar pada bagian peta
+  useEffect(() => {
+    const trimmed = mapSearchQuery.trim();
+    if (trimmed.length < 2) {
+      setSearchResults([]);
+      setIsSearchingMap(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsSearchingMap(true);
+    const timer = setTimeout(async () => {
+      const results = await searchPlacesByName(trimmed);
+      if (!cancelled) {
+        setSearchResults(results);
+        setIsSearchingMap(false);
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [mapSearchQuery]);
+
   const monitoredStudents = locData?.monitored_students ?? 0;
   const outsideStudents = Array.isArray(locData?.outside) ? locData.outside : [];
   const radiusM =
@@ -205,13 +376,27 @@ export default function DetailLokasi() {
   const activeLocationName =
     activePreset?.name ||
     schoolConfig?.school_name ||
-    "Titik Presensi Kustom";
+    "Titik Presensi Aktif";
   const activeLocationSubtitle =
-    activePreset?.subtitle ||
-    `Koordinat tersimpan di server (${centerLat.toFixed(6)}, ${centerLng.toFixed(6)})`;
+    activePreset?.subtitle || "Lokasi aktif tersimpan di database server";
 
-  const dynamicMapEmbedUrl = `https://maps.google.com/maps?q=${centerLat},${centerLng}&z=17&t=${mapLayer}&output=embed`;
-  const dynamicMapExternalUrl = `https://www.google.com/maps/search/?api=1&query=${centerLat},${centerLng}`;
+  // Sumber peta: tampilkan preview hasil pencarian jika sedang memilih/mencari, atau lokasi aktif
+  const isPreviewMode = Boolean(mapPreviewPlace);
+  const dynamicMapEmbedUrl = mapPreviewPlace
+    ? mapPreviewPlace.latitude !== null && mapPreviewPlace.longitude !== null
+      ? `https://maps.google.com/maps?q=${mapPreviewPlace.latitude},${mapPreviewPlace.longitude}&z=17&t=${mapLayer}&output=embed`
+      : `https://maps.google.com/maps?q=${encodeURIComponent(
+          mapPreviewPlace.queryText || mapPreviewPlace.name
+        )}&z=17&t=${mapLayer}&output=embed`
+    : `https://maps.google.com/maps?q=${centerLat},${centerLng}&z=17&t=${mapLayer}&output=embed`;
+
+  const dynamicMapExternalUrl = mapPreviewPlace
+    ? mapPreviewPlace.latitude !== null && mapPreviewPlace.longitude !== null
+      ? `https://www.google.com/maps/search/?api=1&query=${mapPreviewPlace.latitude},${mapPreviewPlace.longitude}`
+      : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+          mapPreviewPlace.queryText || mapPreviewPlace.name
+        )}`
+    : `https://www.google.com/maps/search/?api=1&query=${centerLat},${centerLng}`;
 
   const handleActivateLocation = async (loc) => {
     if (!isAdmin) {
@@ -232,6 +417,7 @@ export default function DetailLokasi() {
         radius_m: Number(loc.radius_m),
       });
       setSchoolConfig(updatedConfig);
+      setMapPreviewPlace(null);
       const refreshedRecap = await getRecapLocation().catch(() => null);
       if (refreshedRecap) setLocData(refreshedRecap);
 
@@ -263,19 +449,35 @@ export default function DetailLokasi() {
 
     setIsLocatingGps(true);
     navigator.geolocation.getCurrentPosition(
-      (position) => {
+      async (position) => {
         const lat = Number(position.coords.latitude.toFixed(6));
         const lng = Number(position.coords.longitude.toFixed(6));
+        const geoInfo = await reverseGeocodeName(lat, lng);
+
         setFormState((prev) => ({
           ...prev,
-          name: prev.name.trim() ? prev.name : "Lokasi GPS Perangkat Saya",
-          latitude: String(lat),
-          longitude: String(lng),
+          name: prev.name.trim()
+            ? prev.name
+            : geoInfo?.name || "Lokasi GPS Perangkat Saya",
+          subtitle: prev.subtitle.trim()
+            ? prev.subtitle
+            : geoInfo?.subtitle || "Terdeteksi otomatis dari GPS perangkat",
+          resolvedLat: lat,
+          resolvedLng: lng,
+          sourceLabel: "GPS Perangkat Saat Ini",
         }));
+
+        setMapPreviewPlace({
+          name: formState.name.trim() || geoInfo?.name || "Lokasi GPS Perangkat Saya",
+          subtitle: geoInfo?.subtitle || "Titik GPS perangkat Anda",
+          latitude: lat,
+          longitude: lng,
+        });
+
         setToast({
           open: true,
-          title: "Koordinat GPS Diperoleh",
-          message: `Lokasi terdeteksi pada ${lat}, ${lng}. Anda dapat menyimpannya ke daftar.`,
+          title: "Lokasi GPS Siap Digunakan",
+          message: `Posisi perangkat berhasil dideteksi (${geoInfo?.name || "GPS Saat Ini"}). Klik Simpan untuk menyimpan.`,
           type: "info",
         });
         setIsLocatingGps(false);
@@ -292,33 +494,67 @@ export default function DetailLokasi() {
     );
   };
 
+  const handleMapSearchSubmit = async (e) => {
+    e.preventDefault();
+    const trimmed = mapSearchQuery.trim();
+    if (!trimmed) return;
+
+    setIsSearchingMap(true);
+    const results = await searchPlacesByName(trimmed);
+    setSearchResults(results);
+    setIsSearchingMap(false);
+
+    if (results.length > 0) {
+      setShowSearchDropdown(true);
+      setMapPreviewPlace(results[0]);
+    } else {
+      setShowSearchDropdown(false);
+      setMapPreviewPlace({
+        name: trimmed,
+        subtitle: "Preview pencarian di Google Maps",
+        latitude: null,
+        longitude: null,
+        queryText: trimmed,
+      });
+    }
+  };
+
+  const handleSelectSearchResult = (item) => {
+    setMapSearchQuery(item.name);
+    setShowSearchDropdown(false);
+    setMapPreviewPlace(item);
+  };
+
+  const handleInsertPreviewToForm = (place = mapPreviewPlace) => {
+    if (!place) return;
+    setFormError("");
+    setFormState((prev) => ({
+      ...prev,
+      name: place.name || prev.name,
+      subtitle: place.subtitle || "",
+      resolvedLat: place.latitude ?? null,
+      resolvedLng: place.longitude ?? null,
+      sourceLabel:
+        place.latitude !== null && place.longitude !== null
+          ? `Dari pencarian peta: ${place.name}`
+          : "",
+    }));
+    setToast({
+      open: true,
+      title: "Dimasukkan ke Lokasi Baru",
+      message: `"${place.name}" siap disimpan ke daftar lokasi presensi.`,
+      type: "info",
+    });
+  };
+
   const handleAddLocation = async ({ activateImmediately }) => {
     setFormError("");
     const trimmedName = formState.name.trim();
-    const parsedLat = Number(formState.latitude);
-    const parsedLng = Number(formState.longitude);
+    const trimmedSubtitle = formState.subtitle.trim();
     const parsedRadius = Number.parseInt(formState.radius_m, 10);
 
     if (!trimmedName || trimmedName.length < 3) {
       setFormError("Nama lokasi wajib diisi minimal 3 karakter.");
-      return;
-    }
-    if (
-      !Number.isFinite(parsedLat) ||
-      formState.latitude.trim() === "" ||
-      parsedLat < -90 ||
-      parsedLat > 90
-    ) {
-      setFormError("Latitude wajib berupa angka desimal antara -90 hingga 90.");
-      return;
-    }
-    if (
-      !Number.isFinite(parsedLng) ||
-      formState.longitude.trim() === "" ||
-      parsedLng < -180 ||
-      parsedLng > 180
-    ) {
-      setFormError("Longitude wajib berupa angka desimal antara -180 hingga 180.");
       return;
     }
     if (!Number.isSafeInteger(parsedRadius) || parsedRadius < 1 || parsedRadius > 5000) {
@@ -326,30 +562,66 @@ export default function DetailLokasi() {
       return;
     }
 
-    const newPreset = {
-      id: `custom-${Date.now()}`,
-      name: trimmedName,
-      subtitle: "Lokasi kustom tersimpan di browser",
-      latitude: Number(parsedLat.toFixed(6)),
-      longitude: Number(parsedLng.toFixed(6)),
-      radius_m: parsedRadius,
-      isDefault: false,
-    };
+    setIsSavingNew(true);
+    try {
+      let targetLat = formState.resolvedLat;
+      let targetLng = formState.resolvedLng;
+      let resolvedSubtitle = trimmedSubtitle;
 
-    const nextCustom = [...customLocations, newPreset];
-    setCustomLocations(nextCustom);
-    saveCustomLocations(nextCustom);
-    setFormState({ name: "", latitude: "", longitude: "", radius_m: "100" });
+      // Jika belum punya titik dari search bar atau GPS, cari otomatis berdasarkan nama/alamat
+      if (targetLat === null || targetLng === null) {
+        const searchQuery = [trimmedName, trimmedSubtitle].filter(Boolean).join(", ");
+        const matches = await searchPlacesByName(searchQuery);
+        if (matches.length > 0) {
+          targetLat = matches[0].latitude;
+          targetLng = matches[0].longitude;
+          if (!resolvedSubtitle) {
+            resolvedSubtitle = matches[0].subtitle;
+          }
+        }
+      }
 
-    if (activateImmediately) {
-      await handleActivateLocation(newPreset);
-    } else {
-      setToast({
-        open: true,
-        title: "Lokasi Ditambahkan ke Daftar",
-        message: `"${newPreset.name}" berhasil disimpan ke daftar preset lokasi.`,
-        type: "success",
+      if (targetLat === null || targetLng === null) {
+        setFormError(
+          `Lokasi "${trimmedName}" tidak ditemukan otomatis di peta. Silakan cari area terdekat lewat Search Bar di atas Peta lalu klik "Masukkan ke Lokasi Baru", atau klik "Ambil GPS Saya Sekarang".`
+        );
+        return;
+      }
+
+      const newPreset = {
+        id: `custom-${Date.now()}`,
+        name: trimmedName,
+        subtitle: resolvedSubtitle || "Lokasi kustom tersimpan di browser",
+        latitude: Number(Number(targetLat).toFixed(6)),
+        longitude: Number(Number(targetLng).toFixed(6)),
+        radius_m: parsedRadius,
+        isDefault: false,
+      };
+
+      const nextCustom = [...customLocations, newPreset];
+      setCustomLocations(nextCustom);
+      saveCustomLocations(nextCustom);
+      setFormState({
+        name: "",
+        subtitle: "",
+        radius_m: "100",
+        resolvedLat: null,
+        resolvedLng: null,
+        sourceLabel: "",
       });
+
+      if (activateImmediately) {
+        await handleActivateLocation(newPreset);
+      } else {
+        setToast({
+          open: true,
+          title: "Lokasi Ditambahkan ke Daftar",
+          message: `"${newPreset.name}" berhasil disimpan ke daftar pilihan di bawah.`,
+          type: "success",
+        });
+      }
+    } finally {
+      setIsSavingNew(false);
     }
   };
 
@@ -384,7 +656,7 @@ export default function DetailLokasi() {
                 Detail & Penyesuaian Titik Lokasi Presensi
               </h2>
               <p className="mt-1 text-xs text-gray-500">
-                Pilih lokasi preset, ambil koordinat GPS saat ini, atau kembalikan ke titik utama MTs Al-Ma'arif 02 Singosari
+                Cari lokasi di peta, tambahkan lokasi baru di atas, atau pilih preset di bawah untuk mengaktifkan lokasi absensi
               </p>
             </div>
           </div>
@@ -412,131 +684,52 @@ export default function DetailLokasi() {
           </div>
         </div>
 
-        {/* PANEL 2 KOLOM: KIRI PENYESUAIAN LOKASI (ARRAY + GPS FORM), KANAN INFO & PETA */}
+        {/* PANEL 2 KOLOM: KIRI (ATAS = LOKASI BARU, BAWAH = PILIHAN), KANAN (INFO + SEARCH BAR + PETA) */}
         <section className="animate-item delay-200 rounded-2xl border border-gray-200 bg-white p-5 shadow-sm md:p-6">
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            {/* KOLOM KIRI: Daftar Preset Lokasi & Form Penyesuaian */}
+            {/* KOLOM KIRI */}
             <div className="flex flex-col gap-5 lg:col-span-5">
-              <div>
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-lg font-extrabold text-gray-900">
-                    Pengaturan Lokasi Geofence
-                  </h3>
-                  <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-bold text-emerald-700">
-                    {locations.length} Preset
-                  </span>
-                </div>
-                <p className="mt-1 text-xs leading-relaxed text-gray-500">
-                  Klik <strong>Gunakan Lokasi Ini</strong> untuk langsung memperbarui titik presensi di database & aplikasi mobile siswa.
-                </p>
-              </div>
-
-              {/* Array Daftar Preset Lokasi */}
-              <div className="space-y-2.5">
-                {locations.map((loc) => {
-                  const isActive =
-                    activePreset?.id === loc.id ||
-                    (!activePreset &&
-                      isSameCoordinates(loc.latitude, loc.longitude, centerLat, centerLng));
-                  const isBusy = updatingLocationId === loc.id;
-
-                  return (
-                    <div
-                      key={loc.id}
-                      className={`rounded-xl border p-3.5 transition-all ${
-                        isActive
-                          ? "border-emerald-500 bg-emerald-50/60 shadow-sm"
-                          : "border-gray-200 bg-gray-50/40 hover:border-gray-300 hover:bg-white"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span
-                              className={`h-2 w-2 shrink-0 rounded-full ${
-                                isActive ? "bg-emerald-600 animate-pulse" : "bg-gray-300"
-                              }`}
-                            />
-                            <h4 className="text-xs font-bold text-gray-900">
-                              {loc.name}
-                            </h4>
-                            {isActive && (
-                              <span className="rounded-full bg-emerald-700 px-2 py-0.5 text-[9px] font-bold text-white">
-                                Sedang Aktif
-                              </span>
-                            )}
-                          </div>
-                          {loc.subtitle && (
-                            <p className="mt-1 text-[11px] text-gray-500">
-                              {loc.subtitle}
-                            </p>
-                          )}
-                          <div className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-gray-600">
-                            <span className="rounded bg-white px-1.5 py-0.5 border border-gray-200">
-                              {Number(loc.latitude).toFixed(4)}, {Number(loc.longitude).toFixed(4)}
-                            </span>
-                            <span className="rounded bg-blue-50 px-1.5 py-0.5 font-sans font-semibold text-blue-700">
-                              Radius {loc.radius_m}m
-                            </span>
-                          </div>
-                        </div>
-
-                        {!loc.isDefault && (
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveCustomLocation(loc.id, loc.name)}
-                            title="Hapus preset kustom"
-                            className="rounded-md p-1 text-gray-400 transition hover:bg-red-50 hover:text-red-600"
-                          >
-                            {icons.trash}
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="mt-3 flex items-center justify-end">
-                        <button
-                          type="button"
-                          disabled={isActive || isBusy || !isAdmin}
-                          onClick={() => handleActivateLocation(loc)}
-                          className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold transition ${
-                            isActive
-                              ? "cursor-default border border-emerald-300 bg-white text-emerald-700"
-                              : "bg-emerald-700 text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
-                          }`}
-                        >
-                          {isActive ? (
-                            <>
-                              {icons.check}
-                              Lokasi Sedang Digunakan
-                            </>
-                          ) : isBusy ? (
-                            "Menerapkan Lokasi..."
-                          ) : (
-                            "Gunakan Lokasi Ini"
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Form Tambah / Ambil GPS Sekarang */}
-              <div className="rounded-xl border border-gray-200 bg-gray-50/60 p-4">
+              {/* 1. BAGIAN ATAS: Tambah Lokasi Baru / Uji Coba (tanpa input Latitude & Longitude) */}
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/30 p-4">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-gray-800">
-                    Tambah Lokasi Baru / Uji Coba
-                  </span>
+                  <div>
+                    <h3 className="text-sm font-extrabold text-gray-900">
+                      Tambah Lokasi Baru / Uji Coba
+                    </h3>
+                    <p className="text-[11px] text-gray-500">
+                      Cari tempat lewat peta di sebelah kanan atau pakai GPS perangkat
+                    </p>
+                  </div>
                   <button
                     type="button"
                     onClick={handleGrabCurrentGps}
                     disabled={isLocatingGps}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-600 bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-700 transition hover:bg-emerald-50 disabled:opacity-60"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-600 bg-white px-2.5 py-1.5 text-[11px] font-bold text-emerald-700 transition hover:bg-emerald-50 disabled:opacity-60"
                   >
                     {icons.gps}
                     {isLocatingGps ? "Mengambil GPS..." : "Ambil GPS Saya Sekarang"}
                   </button>
                 </div>
+
+                {formState.sourceLabel && (
+                  <div className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-[11px] font-semibold text-emerald-800">
+                    <span className="truncate">📍 {formState.sourceLabel}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFormState((p) => ({
+                          ...p,
+                          resolvedLat: null,
+                          resolvedLng: null,
+                          sourceLabel: "",
+                        }))
+                      }
+                      className="shrink-0 text-[10px] font-bold text-emerald-700 hover:underline"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                )}
 
                 {formError && (
                   <div className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] font-medium text-red-700">
@@ -547,88 +740,76 @@ export default function DetailLokasi() {
                 <div className="space-y-2.5">
                   <div>
                     <label className="mb-1 block text-[11px] font-semibold text-gray-700">
-                      Nama Lokasi
+                      Nama Lokasi <span className="text-red-500">*</span>
                     </label>
                     <input
                       type="text"
                       value={formState.name}
                       onChange={(e) => {
-                        setFormState((p) => ({ ...p, name: e.target.value }));
+                        setFormState((p) => ({
+                          ...p,
+                          name: e.target.value,
+                          // Reset resolved coords hanya jika user mengetik nama baru secara manual tanpa sumber peta/GPS
+                          ...(p.sourceLabel ? {} : { resolvedLat: null, resolvedLng: null }),
+                        }));
                         if (formError) setFormError("");
                       }}
-                      placeholder="Contoh: Gedung Vokasi UB Dieng Ruang 2"
+                      placeholder="Contoh: Gedung Vokasi UB Dieng atau Kopi Kampus Malang"
                       className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs text-gray-800 placeholder-gray-400 focus:border-emerald-500 focus:outline-none"
                     />
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    <div className="sm:col-span-2">
                       <label className="mb-1 block text-[11px] font-semibold text-gray-700">
-                        Latitude
+                        Alamat / Keterangan Area
                       </label>
                       <input
-                        type="number"
-                        step="any"
-                        value={formState.latitude}
+                        type="text"
+                        value={formState.subtitle}
                         onChange={(e) => {
-                          setFormState((p) => ({ ...p, latitude: e.target.value }));
+                          setFormState((p) => ({ ...p, subtitle: e.target.value }));
                           if (formError) setFormError("");
                         }}
-                        placeholder="-7.9685"
-                        className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-xs text-gray-800 placeholder-gray-400 focus:border-emerald-500 focus:outline-none"
+                        placeholder="Contoh: Dieng, Kota Malang"
+                        className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs text-gray-800 placeholder-gray-400 focus:border-emerald-500 focus:outline-none"
                       />
                     </div>
                     <div>
                       <label className="mb-1 block text-[11px] font-semibold text-gray-700">
-                        Longitude
+                        Radius (meter)
                       </label>
                       <input
                         type="number"
-                        step="any"
-                        value={formState.longitude}
+                        min={1}
+                        max={5000}
+                        value={formState.radius_m}
                         onChange={(e) => {
-                          setFormState((p) => ({ ...p, longitude: e.target.value }));
+                          setFormState((p) => ({ ...p, radius_m: e.target.value }));
                           if (formError) setFormError("");
                         }}
-                        placeholder="112.6115"
-                        className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-xs text-gray-800 placeholder-gray-400 focus:border-emerald-500 focus:outline-none"
+                        placeholder="100"
+                        className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs text-gray-800 placeholder-gray-400 focus:border-emerald-500 focus:outline-none"
                       />
                     </div>
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-[11px] font-semibold text-gray-700">
-                      Radius Geofence (meter)
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={5000}
-                      value={formState.radius_m}
-                      onChange={(e) => {
-                        setFormState((p) => ({ ...p, radius_m: e.target.value }));
-                        if (formError) setFormError("");
-                      }}
-                      placeholder="100"
-                      className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs text-gray-800 placeholder-gray-400 focus:border-emerald-500 focus:outline-none"
-                    />
                   </div>
 
                   <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
                     <button
                       type="button"
+                      disabled={isSavingNew}
                       onClick={() => handleAddLocation({ activateImmediately: false })}
-                      className="rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-xs font-bold text-gray-700 transition hover:bg-gray-100"
+                      className="rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-xs font-bold text-gray-700 transition hover:bg-gray-100 disabled:opacity-50"
                     >
-                      + Tambah ke Daftar
+                      {isSavingNew ? "Memproses..." : "+ Tambah ke Daftar"}
                     </button>
                     <button
                       type="button"
-                      disabled={Boolean(updatingLocationId) || !isAdmin}
+                      disabled={isSavingNew || Boolean(updatingLocationId) || !isAdmin}
                       onClick={() => handleAddLocation({ activateImmediately: true })}
                       className="rounded-lg bg-emerald-700 px-3 py-2.5 text-xs font-bold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      Simpan & Aktifkan
+                      {isSavingNew ? "Menyimpan..." : "Simpan & Aktifkan"}
                     </button>
                   </div>
 
@@ -639,33 +820,133 @@ export default function DetailLokasi() {
                   )}
                 </div>
               </div>
+
+              {/* 2. BAGIAN BAWAH: Daftar Pilihan Lokasi Presensi */}
+              <div>
+                <div className="mb-2.5 flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-gray-900">
+                      Daftar Pilihan Lokasi Presensi
+                    </h3>
+                    <p className="text-[11px] text-gray-500">
+                      Pilih salah satu lokasi di bawah untuk mengaktifkan absensi di titik tersebut.
+                    </p>
+                  </div>
+                  <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                    {locations.length} Pilihan
+                  </span>
+                </div>
+
+                <div className="space-y-2.5">
+                  {locations.map((loc) => {
+                    const isActive =
+                      activePreset?.id === loc.id ||
+                      (!activePreset &&
+                        isSameCoordinates(loc.latitude, loc.longitude, centerLat, centerLng));
+                    const isBusy = updatingLocationId === loc.id;
+
+                    return (
+                      <div
+                        key={loc.id}
+                        className={`rounded-xl border p-3.5 transition-all ${
+                          isActive
+                            ? "border-emerald-500 bg-emerald-50/60 shadow-sm"
+                            : "border-gray-200 bg-gray-50/40 hover:border-gray-300 hover:bg-white"
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`h-2 w-2 shrink-0 rounded-full ${
+                                  isActive ? "animate-pulse bg-emerald-600" : "bg-gray-300"
+                                }`}
+                              />
+                              <h4 className="text-xs font-bold text-gray-900">
+                                {loc.name}
+                              </h4>
+                              {isActive && (
+                                <span className="rounded-full bg-emerald-700 px-2 py-0.5 text-[9px] font-bold text-white">
+                                  Sedang Aktif
+                                </span>
+                              )}
+                            </div>
+                            {loc.subtitle && (
+                              <p className="mt-1 text-[11px] text-gray-500">
+                                {loc.subtitle}
+                              </p>
+                            )}
+                            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[10px]">
+                              <span className="rounded bg-blue-50 px-2 py-0.5 font-semibold text-blue-700">
+                                Radius {loc.radius_m}m
+                              </span>
+                            </div>
+                          </div>
+
+                          {!loc.isDefault && (
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveCustomLocation(loc.id, loc.name)}
+                              title="Hapus lokasi dari daftar"
+                              className="rounded-md p-1 text-gray-400 transition hover:bg-red-50 hover:text-red-600"
+                            >
+                              {icons.trash}
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="mt-3 flex items-center justify-end">
+                          <button
+                            type="button"
+                            disabled={isActive || isBusy || !isAdmin}
+                            onClick={() => handleActivateLocation(loc)}
+                            className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold transition ${
+                              isActive
+                                ? "cursor-default border border-emerald-300 bg-white text-emerald-700"
+                                : "bg-emerald-700 text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+                            }`}
+                          >
+                            {isActive ? (
+                              <>
+                                {icons.check}
+                                Lokasi Sedang Digunakan
+                              </>
+                            ) : isBusy ? (
+                              "Menerapkan Lokasi..."
+                            ) : (
+                              "Gunakan Lokasi Ini"
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
 
-            {/* KOLOM KANAN: Info Bar 3 Kolom + Peta Dinamis */}
-            <div className="flex flex-col gap-4 lg:col-span-7">
-              {/* Info Strip 3 Kolom di Atas Peta (mengikuti referensi gambar) */}
+            {/* KOLOM KANAN: Info Strip + Search Bar Peta + Peta Dinamis */}
+            <div className="flex flex-col gap-3.5 lg:col-span-7">
+              {/* Info Strip 3 Kolom di Atas Peta */}
               <div className="grid grid-cols-1 gap-3 rounded-xl border border-gray-200 bg-gray-50 p-4 sm:grid-cols-3">
                 <div>
                   <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500">
-                    Lokasi Aktif
+                    Lokasi Aktif Saat Ini
                   </p>
                   <p className="mt-1 text-xs font-extrabold text-gray-900">
                     {activeLocationName}
                   </p>
-                  <p className="mt-0.5 text-[11px] text-emerald-700 font-semibold">
+                  <p className="mt-0.5 text-[11px] font-semibold text-emerald-700">
                     ● Sinkron dengan Mobile
                   </p>
                 </div>
 
                 <div>
                   <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500">
-                    Koordinat Pusat
+                    Alamat / Wilayah
                   </p>
-                  <p className="mt-1 font-mono text-xs font-bold text-gray-900">
-                    {centerLat.toFixed(6)}, {centerLng.toFixed(6)}
-                  </p>
-                  <p className="mt-0.5 text-[11px] text-gray-500">
-                    Titik pusat validasi GPS
+                  <p className="mt-1 line-clamp-2 text-xs font-semibold text-gray-800">
+                    {activeLocationSubtitle}
                   </p>
                 </div>
 
@@ -703,11 +984,132 @@ export default function DetailLokasi() {
                 </div>
               </div>
 
+              {/* Search Bar pada Bagian Peta agar bisa langsung dimasukkan ke Lokasi Baru */}
+              <div ref={searchBoxRef} className="relative z-20">
+                <form
+                  onSubmit={handleMapSearchSubmit}
+                  className="flex flex-col gap-2 rounded-xl border border-gray-200 bg-white p-2.5 shadow-sm sm:flex-row sm:items-center"
+                >
+                  <div className="relative flex-1">
+                    <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-gray-400">
+                      {icons.search}
+                    </span>
+                    <input
+                      type="text"
+                      value={mapSearchQuery}
+                      onFocus={() => {
+                        if (searchResults.length > 0) setShowSearchDropdown(true);
+                      }}
+                      onChange={(e) => {
+                        setMapSearchQuery(e.target.value);
+                        setShowSearchDropdown(true);
+                      }}
+                      placeholder="Cari nama tempat, gedung, sekolah, atau alamat di peta..."
+                      className="w-full rounded-lg border border-gray-200 bg-gray-50 py-2 pl-9 pr-3 text-xs text-gray-800 placeholder-gray-400 focus:border-emerald-500 focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={isSearchingMap}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-bold text-white transition hover:bg-emerald-800 disabled:opacity-60"
+                  >
+                    {isSearchingMap ? "Mencari..." : "Cari di Peta"}
+                  </button>
+                </form>
+
+                {/* Dropdown Hasil Pencarian Tempat */}
+                {showSearchDropdown && mapSearchQuery.trim().length >= 2 && (
+                  <div className="absolute left-0 right-0 mt-1.5 max-h-64 overflow-y-auto rounded-xl border border-gray-200 bg-white p-1.5 shadow-xl">
+                    {isSearchingMap ? (
+                      <p className="px-3 py-2.5 text-xs text-gray-400">
+                        Mencari lokasi di peta...
+                      </p>
+                    ) : searchResults.length === 0 ? (
+                      <div className="px-3 py-2.5 text-xs text-gray-500">
+                        <p>
+                          Tidak ada hasil persis di peta publik untuk{" "}
+                          <strong>"{mapSearchQuery.trim()}"</strong>.
+                        </p>
+                        <p className="mt-1 text-[11px] text-gray-400">
+                          Tekan <strong>Cari di Peta</strong> untuk preview di Google Maps, atau gunakan{" "}
+                          <strong>Ambil GPS Saya Sekarang</strong> jika sedang berada di lokasi tersebut.
+                        </p>
+                      </div>
+                    ) : (
+                      searchResults.map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex items-center justify-between gap-2 rounded-lg px-3 py-2 transition hover:bg-emerald-50/70"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleSelectSearchResult(item)}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <p className="truncate text-xs font-bold text-gray-900">
+                              {item.name}
+                            </p>
+                            <p className="truncate text-[11px] text-gray-500">
+                              {item.subtitle}
+                            </p>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleSelectSearchResult(item);
+                              handleInsertPreviewToForm(item);
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-600 bg-white px-2.5 py-1 text-[10px] font-bold text-emerald-700 transition hover:bg-emerald-700 hover:text-white"
+                          >
+                            {icons.plus}
+                            Masukkan ke Lokasi Baru
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                {/* Banner Preview Lokasi Hasil Pencarian + Tombol Masukkan ke Lokasi Baru */}
+                {mapPreviewPlace && (
+                  <div className="mt-2 flex flex-col items-start justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 sm:flex-row sm:items-center">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-700">
+                        Hasil Pencarian Peta
+                      </p>
+                      <p className="truncate text-xs font-extrabold text-gray-900">
+                        {mapPreviewPlace.name}
+                      </p>
+                      <p className="truncate text-[11px] text-gray-600">
+                        {mapPreviewPlace.subtitle}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleInsertPreviewToForm(mapPreviewPlace)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-[11px] font-bold text-white transition hover:bg-emerald-800"
+                      >
+                        {icons.plus}
+                        Masukkan ke Lokasi Baru
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMapPreviewPlace(null)}
+                        className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-gray-600 hover:bg-gray-100"
+                      >
+                        Tutup Preview
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Map Canvas dengan Floating Card Lokasi */}
-              <div className="relative flex-1 min-h-[420px] overflow-hidden rounded-xl border border-gray-200 bg-gray-100">
+              <div className="relative min-h-[430px] flex-1 overflow-hidden rounded-xl border border-gray-200 bg-gray-100">
                 <iframe
-                  key={`${centerLat}-${centerLng}-${mapLayer}`}
-                  title={`Peta ${activeLocationName}`}
+                  key={dynamicMapEmbedUrl}
+                  title={`Peta ${isPreviewMode ? mapPreviewPlace.name : activeLocationName}`}
                   src={dynamicMapEmbedUrl}
                   className="absolute inset-0 h-full w-full border-0"
                   loading="lazy"
@@ -719,21 +1121,31 @@ export default function DetailLokasi() {
                 <div className="pointer-events-auto absolute bottom-3 left-3 z-10 max-w-xs rounded-xl border border-gray-200 bg-white/95 p-3 shadow-lg backdrop-blur-sm">
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[9px] font-bold text-emerald-700">
-                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-600" />
-                        Titik Presensi Aktif
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-bold ${
+                          isPreviewMode
+                            ? "bg-blue-100 text-blue-700"
+                            : "bg-emerald-100 text-emerald-700"
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 animate-pulse rounded-full ${
+                            isPreviewMode ? "bg-blue-600" : "bg-emerald-600"
+                          }`}
+                        />
+                        {isPreviewMode ? "Preview Pencarian Peta" : "Titik Presensi Aktif"}
                       </span>
                       <p className="mt-1 text-xs font-extrabold text-gray-900">
-                        {activeLocationName}
+                        {isPreviewMode ? mapPreviewPlace.name : activeLocationName}
                       </p>
                       <p className="mt-0.5 text-[10px] text-gray-500">
-                        {activeLocationSubtitle}
+                        {isPreviewMode ? mapPreviewPlace.subtitle : activeLocationSubtitle}
                       </p>
                     </div>
                   </div>
                   <div className="mt-2 flex items-center justify-between border-t border-gray-100 pt-2 text-[10px]">
-                    <span className="font-mono font-semibold text-gray-600">
-                      Radius: {radiusM}m
+                    <span className="font-semibold text-gray-600">
+                      Radius aktif: {radiusM}m
                     </span>
                     <a
                       href={dynamicMapExternalUrl}
@@ -826,7 +1238,7 @@ export default function DetailLokasi() {
                   <th className="px-4 py-3 text-center">Kelas</th>
                   <th className="px-4 py-3 text-center">Jarak</th>
                   <th className="px-4 py-3 text-center">Waktu</th>
-                  <th className="px-4 py-3 text-left">Koordinat Terdeteksi</th>
+                  <th className="px-4 py-3 text-left">Lokasi Terdeteksi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100 text-xs">
@@ -866,10 +1278,19 @@ export default function DetailLokasi() {
                       <td className="px-4 py-3 text-center text-gray-700">
                         {formatAttemptTime(s.attempted_at)}
                       </td>
-                      <td className="px-4 py-3 font-mono text-gray-600">
-                        {s.latitude !== null && s.longitude !== null
-                          ? `${s.latitude}, ${s.longitude}`
-                          : "—"}
+                      <td className="px-4 py-3 text-gray-600">
+                        {s.latitude !== null && s.longitude !== null ? (
+                          <a
+                            href={`https://www.google.com/maps/search/?api=1&query=${s.latitude},${s.longitude}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 font-semibold text-emerald-700 hover:underline"
+                          >
+                            Lihat titik di Maps {icons.external}
+                          </a>
+                        ) : (
+                          "—"
+                        )}
                       </td>
                     </tr>
                   ))

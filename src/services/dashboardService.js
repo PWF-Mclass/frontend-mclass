@@ -50,6 +50,19 @@ export async function getRecapLocation(date) {
   return response.data;
 }
 
+export async function getSchoolConfig() {
+  const response = await api("/school/config");
+  return response.data;
+}
+
+export async function updateSchoolGeofence(payload) {
+  const response = await api("/school/geofence", {
+    method: "PATCH",
+    body: payload,
+  });
+  return response.data;
+}
+
 export async function listLeaveRequests(params = {}) {
   const search = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => {

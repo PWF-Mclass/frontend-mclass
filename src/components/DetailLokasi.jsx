@@ -818,7 +818,7 @@ export default function DetailLokasi() {
                   </span>
                 </div>
 
-                <div className="space-y-2.5">
+                <div className="grid grid-cols-1 grid-rows-[repeat(3,minmax(10.75rem,auto))] gap-2.5">
                   {visibleLocations.map((loc) => {
                     const isActive =
                       activePreset?.id === loc.id ||
@@ -904,15 +904,15 @@ export default function DetailLokasi() {
                   })}
                 </div>
                 {locations.length > LOCATIONS_PER_PAGE && (
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-[11px] text-gray-500">
+                  <div className="mt-3 grid grid-cols-1 items-center gap-2 sm:grid-cols-[1fr_auto_1fr]">
+                    <p className="text-center text-[11px] text-gray-500 sm:justify-self-start sm:text-left">
                       Menampilkan {firstVisibleLocationIndex + 1}–
                       {firstVisibleLocationIndex + visibleLocations.length} dari{" "}
                       {locations.length} lokasi
                     </p>
                     <nav
                       aria-label="Pagination lokasi"
-                      className="flex items-center gap-1"
+                      className="flex items-center justify-center gap-1 sm:col-start-2"
                     >
                       <button
                         type="button"

@@ -10,6 +10,7 @@ import {
 } from "../services/dashboardService";
 
 const CUSTOM_LOCATIONS_STORAGE_KEY = "mclass_geofence_presets_v1";
+const LOCATIONS_PER_PAGE = 3;
 
 const DEFAULT_LOCATIONS = [
   {
@@ -50,13 +51,6 @@ const icons = {
     <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
       <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
       <circle cx="12" cy="7" r="4" />
-    </svg>
-  ),
-  warning: (
-    <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-      <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
-      <line x1="12" x2="12" y1="9" y2="13" />
-      <line x1="12" x2="12.01" y1="17" y2="17" />
     </svg>
   ),
   external: (
@@ -121,20 +115,6 @@ function isSameCoordinates(aLat, aLng, bLat, bLng) {
   return (
     Math.abs(Number(aLat) - Number(bLat)) < 0.00025 &&
     Math.abs(Number(aLng) - Number(bLng)) < 0.00025
-  );
-}
-
-function formatAttemptTime(isoStr) {
-  if (!isoStr) return "—";
-  const parsed = new Date(isoStr);
-  if (Number.isNaN(parsed.getTime())) return isoStr;
-  return (
-    parsed.toLocaleTimeString("id-ID", {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-      timeZone: "Asia/Jakarta",
-    }) + " WIB"
   );
 }
 
@@ -255,11 +235,10 @@ export default function DetailLokasi() {
 
   const [locData, setLocData] = useState(null);
   const [schoolConfig, setSchoolConfig] = useState(null);
-  const [isLoading, setIsLoading] = useState(true);
-
   const [customLocations, setCustomLocations] = useState(() =>
     loadSavedCustomLocations()
   );
+  const [locationPage, setLocationPage] = useState(1);
   const [mapLayer, setMapLayer] = useState("m"); // 'm' = peta jalan, 'k' = satelit
   const [updatingLocationId, setUpdatingLocationId] = useState(null);
   const [isLocatingGps, setIsLocatingGps] = useState(false);
@@ -295,19 +274,22 @@ export default function DetailLokasi() {
     () => [...DEFAULT_LOCATIONS, ...customLocations],
     [customLocations]
   );
+  const totalLocationPages = Math.ceil(locations.length / LOCATIONS_PER_PAGE);
+  const currentLocationPage = Math.min(locationPage, totalLocationPages || 1);
+  const firstVisibleLocationIndex =
+    (currentLocationPage - 1) * LOCATIONS_PER_PAGE;
+  const visibleLocations = locations.slice(
+    firstVisibleLocationIndex,
+    firstVisibleLocationIndex + LOCATIONS_PER_PAGE
+  );
 
   const fetchLocationState = useCallback(async () => {
-    setIsLoading(true);
-    try {
-      const [recapRes, configRes] = await Promise.all([
-        getRecapLocation().catch(() => null),
-        getSchoolConfig().catch(() => null),
-      ]);
-      if (recapRes) setLocData(recapRes);
-      if (configRes) setSchoolConfig(configRes);
-    } finally {
-      setIsLoading(false);
-    }
+    const [recapRes, configRes] = await Promise.all([
+      getRecapLocation().catch(() => null),
+      getSchoolConfig().catch(() => null),
+    ]);
+    if (recapRes) setLocData(recapRes);
+    if (configRes) setSchoolConfig(configRes);
   }, []);
 
   useEffect(() => {
@@ -351,7 +333,6 @@ export default function DetailLokasi() {
   }, [mapSearchQuery]);
 
   const monitoredStudents = locData?.monitored_students ?? 0;
-  const outsideStudents = Array.isArray(locData?.outside) ? locData.outside : [];
   const radiusM =
     schoolConfig?.geofence?.radius_m ?? locData?.radius_m ?? 100;
   const centerLat = Number(
@@ -838,7 +819,7 @@ export default function DetailLokasi() {
                 </div>
 
                 <div className="space-y-2.5">
-                  {locations.map((loc) => {
+                  {visibleLocations.map((loc) => {
                     const isActive =
                       activePreset?.id === loc.id ||
                       (!activePreset &&
@@ -922,6 +903,60 @@ export default function DetailLokasi() {
                     );
                   })}
                 </div>
+                {locations.length > LOCATIONS_PER_PAGE && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] text-gray-500">
+                      Menampilkan {firstVisibleLocationIndex + 1}–
+                      {firstVisibleLocationIndex + visibleLocations.length} dari{" "}
+                      {locations.length} lokasi
+                    </p>
+                    <nav
+                      aria-label="Pagination lokasi"
+                      className="flex items-center gap-1"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setLocationPage(currentLocationPage - 1)
+                        }
+                        disabled={currentLocationPage === 1}
+                        className="rounded-md border border-gray-200 px-2.5 py-1 text-xs font-semibold text-gray-600 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Sebelumnya
+                      </button>
+                      {Array.from(
+                        { length: totalLocationPages },
+                        (_, index) => index + 1
+                      ).map((page) => (
+                        <button
+                          key={page}
+                          type="button"
+                          onClick={() => setLocationPage(page)}
+                          aria-current={
+                            currentLocationPage === page ? "page" : undefined
+                          }
+                          className={`min-w-8 rounded-md border px-2.5 py-1 text-xs font-semibold transition ${
+                            currentLocationPage === page
+                              ? "border-emerald-700 bg-emerald-700 text-white"
+                              : "border-gray-200 text-gray-600 hover:bg-gray-50"
+                          }`}
+                        >
+                          {page}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setLocationPage(currentLocationPage + 1)
+                        }
+                        disabled={currentLocationPage === totalLocationPages}
+                        className="rounded-md border border-gray-200 px-2.5 py-1 text-xs font-semibold text-gray-600 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Berikutnya
+                      </button>
+                    </nav>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1162,8 +1197,8 @@ export default function DetailLokasi() {
           </div>
         </section>
 
-        {/* 2 STAT CARDS - Animasi Masuk */}
-        <div className="animate-item delay-300 mt-5 grid grid-cols-1 gap-4 md:grid-cols-2">
+        {/* STAT CARD - Animasi Masuk */}
+        <div className="animate-item delay-300 mt-5 grid grid-cols-1 gap-4">
           <div className="rounded-xl border border-gray-200 border-l-4 border-l-blue-500 bg-white p-4 transition-all duration-300 hover:-translate-y-1 hover:shadow-md">
             <div className="flex items-start justify-between">
               <div>
@@ -1185,120 +1220,7 @@ export default function DetailLokasi() {
               </div>
             </div>
           </div>
-
-          <div className="rounded-xl border border-gray-200 border-l-4 border-l-red-500 bg-white p-4 transition-all duration-300 hover:-translate-y-1 hover:shadow-md">
-            <div className="flex items-start justify-between">
-              <div>
-                <p className="text-xs font-bold tracking-wide text-gray-600">
-                  Di Luar Radius
-                </p>
-                <div className="mt-2 flex items-baseline gap-1.5">
-                  <span className="text-3xl font-extrabold text-red-600">
-                    {outsideStudents.length}
-                  </span>
-                  <span className="text-xs font-semibold text-gray-500">Siswa</span>
-                </div>
-                <p className="mt-1 text-xs text-red-600">
-                  {outsideStudents.length > 0
-                    ? "Perlu tindak lanjut"
-                    : "Tidak ada pelanggaran radius hari ini"}
-                </p>
-              </div>
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-red-50 text-red-600">
-                {icons.warning}
-              </div>
-            </div>
-          </div>
         </div>
-
-        {/* TABEL SISWA DI LUAR RADIUS - Animasi Masuk */}
-        <section className="animate-item delay-400 mt-4 rounded-xl border border-gray-200 bg-white transition-all duration-300 hover:shadow-md">
-          <div className="flex flex-col items-start justify-between gap-3 border-b border-gray-100 p-5 sm:flex-row sm:items-center">
-            <div className="flex items-start gap-2">
-              <span className="mt-0.5 text-red-500">{icons.warning}</span>
-              <div>
-                <h3 className="text-sm font-bold text-gray-900">
-                  Siswa Terdeteksi di Luar Radius
-                </h3>
-                <p className="mt-0.5 text-[10px] text-gray-500">
-                  Daftar siswa yang mencoba melakukan presensi di luar radius geofence hari ini
-                </p>
-              </div>
-            </div>
-            <span className="rounded-full bg-red-100 px-2.5 py-1 text-[10px] font-bold text-red-700">
-              {outsideStudents.length} Siswa
-            </span>
-          </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full">
-              <thead>
-                <tr className="border-b border-gray-100 text-[10px] font-bold uppercase tracking-wider text-gray-500">
-                  <th className="px-4 py-3 text-left">Nama Siswa</th>
-                  <th className="px-4 py-3 text-center">Kelas</th>
-                  <th className="px-4 py-3 text-center">Jarak</th>
-                  <th className="px-4 py-3 text-center">Waktu</th>
-                  <th className="px-4 py-3 text-left">Lokasi Terdeteksi</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100 text-xs">
-                {isLoading ? (
-                  <tr>
-                    <td colSpan={5} className="px-4 py-6 text-center text-xs text-gray-400">
-                      Memuat data geolokasi dari database...
-                    </td>
-                  </tr>
-                ) : outsideStudents.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="px-4 py-6 text-center text-xs text-gray-400">
-                      Tidak ada siswa yang terdeteksi melakukan presensi di luar radius hari ini.
-                    </td>
-                  </tr>
-                ) : (
-                  outsideStudents.map((s) => (
-                    <tr key={s.attempt_id} className="transition-colors hover:bg-gray-50/50">
-                      <td className="px-4 py-3 font-semibold text-gray-900">
-                        <Link
-                          to={`/validasi-wajah/${s.attempt_id}`}
-                          className="hover:text-emerald-700 hover:underline"
-                        >
-                          {s.name}
-                        </Link>
-                      </td>
-                      <td className="px-4 py-3 text-center">
-                        <span className="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
-                          {s.class?.name || "-"}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-center font-bold text-red-600">
-                        {s.distance_m !== null && s.distance_m !== undefined
-                          ? `${Math.round(s.distance_m)} m dari pusat`
-                          : "Di luar radius"}
-                      </td>
-                      <td className="px-4 py-3 text-center text-gray-700">
-                        {formatAttemptTime(s.attempted_at)}
-                      </td>
-                      <td className="px-4 py-3 text-gray-600">
-                        {s.latitude !== null && s.longitude !== null ? (
-                          <a
-                            href={`https://www.google.com/maps/search/?api=1&query=${s.latitude},${s.longitude}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 font-semibold text-emerald-700 hover:underline"
-                          >
-                            Lihat titik di Maps {icons.external}
-                          </a>
-                        ) : (
-                          "—"
-                        )}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </section>
 
         <Toast
           isOpen={toast.open}

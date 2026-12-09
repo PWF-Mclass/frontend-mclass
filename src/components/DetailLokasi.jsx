@@ -12,6 +12,17 @@ import {
 const CUSTOM_LOCATIONS_STORAGE_KEY = "mclass_geofence_presets_v1";
 const LOCATIONS_PER_PAGE = 3;
 
+/**
+ * Nama sekolah yang ditampilkan di aplikasi mobile harus ikut lokasi aktif.
+ * Suffix penanda seperti "(Uji Coba)" / "(Lokasi Asli)" dibuang agar rapi.
+ */
+function buildSchoolNameFromLocation(location) {
+  const rawName = String(location?.name ?? "").trim();
+  const cleaned = rawName.replace(/\s*\([^)]*\)\s*$/g, "").trim();
+  const candidate = cleaned.length >= 3 ? cleaned : rawName;
+  return candidate.slice(0, 150);
+}
+
 const DEFAULT_LOCATIONS = [
   {
     id: "mts-singosari",
@@ -392,10 +403,12 @@ export default function DetailLokasi() {
 
     setUpdatingLocationId(loc.id);
     try {
+      const syncedSchoolName = buildSchoolNameFromLocation(loc);
       const updatedConfig = await updateSchoolGeofence({
         latitude: Number(loc.latitude),
         longitude: Number(loc.longitude),
         radius_m: Number(loc.radius_m),
+        school_name: syncedSchoolName,
       });
       setSchoolConfig(updatedConfig);
       setMapPreviewPlace(null);
